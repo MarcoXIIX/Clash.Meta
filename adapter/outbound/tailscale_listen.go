@@ -30,6 +30,86 @@ func (t *Tailscale) Start(ctx context.Context) error {
 	return t.ensureStarted(ctx)
 }
 
+// Rebind has the engine open its UDP sockets anew, on the ports they had,
+// drop the TCP connections it holds to the coordination server and the
+// relays, and look for its own address and its paths again.
+//
+// A socket belongs to the routes of the moment it was opened. On Android
+// one is kept out of the app's own VPN only if the VPN was up at that
+// moment: a socket from before then sends through the tunnel and so through
+// the profile's rules, a connection from before breaks, and both stay that
+// way, because the engine learns of a new network there only by asking
+// every ten minutes and of the VPN not at all. The host knows when the VPN
+// came up or the network changed, and says so here.
+//
+// An engine that has not started has nothing to open anew; one that is
+// starting is waited for, since its sockets may be from before the change.
+func (t *Tailscale) Rebind(ctx context.Context) error {
+	if !t.starting.Load() {
+		return nil
+	}
+	select {
+	case <-t.startedCh:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.ctx.Done():
+		return t.ctx.Err()
+	}
+	if !t.serverStarted {
+		return nil
+	}
+	sys := t.server.Sys()
+	if sys == nil {
+		return nil
+	}
+	if monitor, ok := sys.NetMon.GetOK(); ok {
+		monitor.InjectEvent()
+	}
+	t.closeSystemConns()
+	if conn, ok := sys.MagicSock.GetOK(); ok {
+		conn.Rebind()
+		conn.ReSTUN("rebind")
+	}
+	return nil
+}
+
+// tailscaleSystemConn is a TCP connection the engine opened outside the
+// tailnet, kept on a list so that Rebind can close it.
+type tailscaleSystemConn struct {
+	net.Conn
+	owner *Tailscale
+}
+
+func (c *tailscaleSystemConn) Close() error {
+	c.owner.systemConnsMu.Lock()
+	delete(c.owner.systemConns, c)
+	c.owner.systemConnsMu.Unlock()
+	return c.Conn.Close()
+}
+
+func (t *Tailscale) trackSystemConn(conn net.Conn) net.Conn {
+	tracked := &tailscaleSystemConn{Conn: conn, owner: t}
+	t.systemConnsMu.Lock()
+	if t.systemConns == nil {
+		t.systemConns = map[*tailscaleSystemConn]struct{}{}
+	}
+	t.systemConns[tracked] = struct{}{}
+	t.systemConnsMu.Unlock()
+	return tracked
+}
+
+// closeSystemConns closes the connections under the engine's feet; it
+// dials again as it does after any broken connection.
+func (t *Tailscale) closeSystemConns() {
+	t.systemConnsMu.Lock()
+	conns := t.systemConns
+	t.systemConns = nil
+	t.systemConnsMu.Unlock()
+	for conn := range conns {
+		_ = conn.Conn.Close()
+	}
+}
+
 // Addrs returns this node's tailnet addresses, invalid until the engine has
 // been given them.
 func (t *Tailscale) Addrs() (v4, v6 netip.Addr) {

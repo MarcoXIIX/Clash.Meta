@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -47,6 +48,14 @@ type Tailscale struct {
 	backendInitErr  error
 
 	serverStarted bool
+
+	// starting is set before the engine opens its first socket and
+	// startedCh closed once it has opened them; see Rebind.
+	starting  atomic.Bool
+	startedCh chan struct{}
+
+	systemConnsMu sync.Mutex
+	systemConns   map[*tailscaleSystemConn]struct{}
 
 	unregisterDNSResolver func()
 }
@@ -143,6 +152,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		ctx:           ctx,
 		cancel:        cancel,
 		backendInitCh: make(chan struct{}),
+		startedCh:     make(chan struct{}),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	outbound.server = &tsnet.Server{
@@ -155,7 +165,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
 			conn, err := outbound.dialer.DialContext(ctx, network, address)
 			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
-			return conn, err
+			if err != nil {
+				return nil, err
+			}
+			return outbound.trackSystemConn(conn), nil
 		},
 		SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
 			log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", option.Name, network, address)
@@ -185,12 +198,15 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 
 func (t *Tailscale) start() error {
 	t.startOnce.Do(func() {
-		if err := t.server.Start(); err != nil {
+		t.starting.Store(true)
+		err := t.server.Start()
+		t.serverStarted = err == nil
+		close(t.startedCh)
+		if err != nil {
 			t.startErr = err
 			t.setBackendInitialized(err)
 			return
 		}
-		t.serverStarted = true
 		ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
 		defer cancel()
 		if err := t.applyPrefs(ctx); err != nil {
